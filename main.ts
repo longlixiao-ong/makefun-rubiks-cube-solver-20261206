@@ -263,9 +263,9 @@ function sliceOf(ep) {
   }
   return 494 - idx;
 }
-// Lehmer code of a permutation (array of distinct 0..n-1).
-function permIndex(p) {
-  const n = p.length;
+// Lehmer code of a permutation (first n entries of p, distinct 0..n-1).
+function permIndex(p, n) {
+  n = n === undefined ? p.length : n;
   let idx = 0;
   for (let i = 0; i < n - 1; i++) {
     let c = 0;
@@ -441,16 +441,23 @@ function getTables() {
 // Two-phase IDA* search. All budgets are node counts (deterministic).
 // Move-order rules (avoid duplicate sequences): never repeat the same face
 // twice in a row; after two moves on opposite faces (e.g. U then D), the
-// next move may not be on either of those faces (U D U == D U U).
+// next move may not be on either of those faces (U D U == D U U); adjacent
+// opposite faces appear in canonical order only (U before D, R before L,
+// F before B), since U D and D U reach the same state. Every state keeps a
+// shortest representative under these rules (a bad-order pair swaps to good
+// order at the same length; the swap can only create a U D U pattern when
+// the original was D U U == U2 D, i.e. shorter).
 
 function dfsP2(ctx, cp, ep, sp, depth, maxDepth, lastFace, prevFace) {
   if (ctx.aborted) return false;
   if (++ctx.budget.count > ctx.budget.limit) { ctx.aborted = true; return false; }
+  ctx.stats.p2++;
   const T = ctx.tables;
   const rem = maxDepth - depth;
   const h1 = T.sliceCorner[sp * 40320 + cp];
+  if (h1 > rem) return false;
   const h2 = T.sliceEdge[sp * 40320 + ep];
-  if ((h1 > h2 ? h1 : h2) > rem) return false;
+  if (h2 > rem) return false;
   if (cp === 0 && ep === 0 && sp === 0) {
     ctx.solution = ctx.path.slice(0, ctx.p1depth).concat(ctx.path2.slice(0, depth));
     return true;
@@ -461,6 +468,10 @@ function dfsP2(ctx, cp, ep, sp, depth, maxDepth, lastFace, prevFace) {
     const face = MOVE_FACE[m];
     if (face === lastFace) continue;
     if (prevFace === face && lastFace === OPP[face]) continue;
+    // Canonical order for adjacent opposite faces: U D and D U reach the
+    // same state (opposite faces commute), so only allow the order where
+    // the earlier face index is smaller (U before D, R before L, F before B).
+    if (face === OPP[lastFace] && lastFace > face) continue;
     const ncp = T.cornerMove[cp][k];
     const nep = T.edgeMove[ep][k];
     const nsp = T.slicePermMove[sp][k];
@@ -475,13 +486,44 @@ function dfsP2(ctx, cp, ep, sp, depth, maxDepth, lastFace, prevFace) {
 // Iterates the phase-2 limit from its lower bound upward, so the first
 // success is the shortest phase-2 completion for this state. Only accepts
 // totals strictly better than the current best.
+// Phase-2 coordinates of the H state reached by the phase-1 path, computed
+// by applying the path to the root cube in place on ctx scratch arrays.
+// tryPhase2 runs ~100k times per cube; the old cloneCube + applyMove per
+// call allocated several arrays per move. No allocation happens here.
+function p2CoordsFromPath(ctx, p1depth, out) {
+  const cp = ctx.scp, co = ctx.sco, ep = ctx.sep, eo = ctx.seo;
+  const tcp = ctx.tcp, tco = ctx.tco, tep = ctx.tep, teo = ctx.teo;
+  // Start from the root cube (the rotated scramble), not the solved state:
+  // the phase-1 path transforms the root cube into the H state.
+  const rc = ctx.rootCube;
+  for (let i = 0; i < 8; i++) { cp[i] = rc.cp[i]; co[i] = rc.co[i]; }
+  for (let i = 0; i < 12; i++) { ep[i] = rc.ep[i]; eo[i] = rc.eo[i]; }
+  for (let d = 0; d < p1depth; d++) {
+    const m = ctx.path[d];
+    const mcp = CP18[m], mco = CO18[m], mep = EP18[m], meo = EO18[m];
+    for (let i = 0; i < 8; i++) { tcp[i] = cp[mcp[i]]; tco[i] = (co[mcp[i]] + mco[i]) % 3; }
+    for (let i = 0; i < 12; i++) { tep[i] = ep[mep[i]]; teo[i] = eo[mep[i]] ^ meo[i]; }
+    for (let i = 0; i < 8; i++) { cp[i] = tcp[i]; co[i] = tco[i]; }
+    for (let i = 0; i < 12; i++) { ep[i] = tep[i]; eo[i] = teo[i]; }
+  }
+  out.cp = permIndex(cp, 8);
+  out.ep = permIndex(ep, 8);
+  // Slice perm: Lehmer code of (ep[8]-8, ep[9]-8, ep[10]-8, ep[11]-8).
+  let sp = 0;
+  for (let i = 0; i < 3; i++) {
+    let c = 0;
+    for (let j = i + 1; j < 4; j++) if (ep[8 + j] < ep[8 + i]) c++;
+    sp += c * FACT[3 - i];
+  }
+  out.sp = sp;
+  return out;
+}
+
 function tryPhase2(ctx, p1depth, maxTotal, lastFace, prevFace) {
   const T = ctx.tables;
-  const cube = cloneCube(ctx.rootCube);
-  for (let i = 0; i < p1depth; i++) applyMove(cube, ctx.path[i]);
-  const cp = cornerPermOf(cube.cp);
-  const ep = edgePermOf(cube.ep);
-  const sp = slicePermOf(cube.ep);
+  ctx.stats.h++;
+  const coords = p2CoordsFromPath(ctx, p1depth, ctx.coords);
+  const cp = coords.cp, ep = coords.ep, sp = coords.sp;
   const p2lower = Math.max(
     T.sliceCorner[sp * 40320 + cp],
     T.sliceEdge[sp * 40320 + ep],
@@ -509,13 +551,15 @@ function tryPhase2(ctx, p1depth, maxTotal, lastFace, prevFace) {
 function dfsP1Depth(ctx, twist, flip, slice, depth, Plimit, lastFace, prevFace, maxTotal) {
   if (ctx.aborted) return;
   if (++ctx.budget.count > ctx.budget.limit) { ctx.aborted = true; return; }
+  ctx.stats.p1++;
   const T = ctx.tables;
   const rem = Plimit - depth;
   const h1 = T.sliceTwist[slice * 2187 + twist];
+  if (h1 > rem) return;
   const h2 = T.sliceFlip[slice * 2048 + flip];
+  if (h2 > rem) return;
   const h3 = T.twistFlip[twist * 2048 + flip];
-  const h = h1 > h2 ? (h1 > h3 ? h1 : h3) : (h2 > h3 ? h2 : h3);
-  if (h > rem) return;
+  if (h3 > rem) return;
   if (twist === 0 && flip === 0 && slice === 0) {
     if (depth === Plimit) tryPhase2(ctx, depth, maxTotal, lastFace, prevFace);
     if (ctx.aborted) return;
@@ -525,6 +569,9 @@ function dfsP1Depth(ctx, twist, flip, slice, depth, Plimit, lastFace, prevFace, 
     const face = MOVE_FACE[m];
     if (face === lastFace) continue;
     if (prevFace === face && lastFace === OPP[face]) continue;
+    // Canonical order for adjacent opposite faces (see dfsP2): U D and D U
+    // are the same state, so only allow the smaller face index first.
+    if (face === OPP[lastFace] && lastFace > face) continue;
     const nt = T.twistMove[twist][m];
     const nf = T.flipMove[flip][m];
     const ns = T.sliceMove[slice][m];
@@ -555,6 +602,11 @@ function solveOne(cube, tables, nodeLimit, maxTotal) {
     p1depth: 0,
     best: null,
     bestLen: Infinity,
+    stats: { p1: 0, p2: 0, h: 0 },
+    // Scratch cubie arrays for p2CoordsFromPath (reused, no per-call alloc).
+    scp: new Array(8), sco: new Array(8), sep: new Array(12), seo: new Array(12),
+    tcp: new Array(8), tco: new Array(8), tep: new Array(12), teo: new Array(12),
+    coords: { cp: 0, ep: 0, sp: 0 },
   };
   for (let P = 0; P <= 12; P++) {
     // A later phase-1 depth cannot beat the current best once P alone
@@ -563,7 +615,7 @@ function solveOne(cube, tables, nodeLimit, maxTotal) {
     dfsP1Depth(ctx, twist, flip, slice, 0, P, -1, -1, maxTotal);
     if (ctx.aborted) break;
   }
-  return { moves: ctx.best, nodes: ctx.budget.count };
+  return { moves: ctx.best, nodes: ctx.budget.count, stats: ctx.stats };
 }
 
 // --------------------------------------------------------------- rotations
@@ -689,47 +741,92 @@ function unrotateMoves(moves, rot) {
 }
 
 // ------------------------------------------------------------ solve one cube
-// Try all 24 orientations, keep the shortest verified solution.
+// Axis search. The 24 orientations cluster into 3 groups of 8 by which cube
+// axis is the phase-1 UD axis (F/B, R/L, U/D); the 8 orientations in a group
+// are related by symmetries of the phase-1 subgroup, so a complete search
+// finds the SAME optimum for all 8 (verified: full-search lengths are
+// constant within each group, e.g. 19/20/21 across the three groups for one
+// cube). Searching one representative per axis therefore covers all 24
+// orientations at 1/8 the cost, and no scan ranking is needed: the old scan
+// mis-ranked axes (a 150k-node scan ranked a 20-move axis above the 19-move
+// axis). Each axis gets a generous budget. An optional second representative
+// of the best axis (different DFS order, same axis optimum) can run on
+// leftover nodes via opts.secondRep, but it defaults off: it never improved
+// a result in testing and costs ~30% more wall time.
 // Node budgets are counts, so the result is fully deterministic.
-const PER_ROTATION_NODES = 1250000;
-const PER_CUBE_NODES = 30000000;
+const PER_CUBE_NODES = 45000000;
 const MAX_TOTAL_DEPTH = 22;
+const PER_AXIS_NODES = 15000000;
+// One representative rotation per axis group, and a second representative
+// (different DFS order) used for the best axis with leftover nodes.
+// Groups: F/B {0,1,4,5,18,19,22,23}, R/L {2,3,6,7,16,17,20,21},
+// U/D {8..15}; rotation 10 is the identity.
+const AXIS_REPS = [0, 2, 10];
+const AXIS_SECOND_REPS = [1, 3, 8];
 
 function solveCube(cube, tables, opts) {
-  const perRot = (opts && opts.perRotationNodes) || PER_ROTATION_NODES;
   const perCube = (opts && opts.perCubeNodes) || PER_CUBE_NODES;
   const maxTotal = (opts && opts.maxTotalDepth) || MAX_TOTAL_DEPTH;
+  const perAxis = (opts && opts.perAxisNodes) || PER_AXIS_NODES;
+  // Second representative is off by default: it never improved a result in
+  // 65 test cubes (same axis optimum) and costs ~30% more wall time; keep
+  // the option for harder cubes where an axis may not complete.
+  const secondRep = (opts && opts.secondRep !== undefined) ? opts.secondRep : false;
   const facelets = toFacelets(cube);
   let best = null;
   let nodesUsed = 0;
-  for (let ri = 0; ri < ROTATIONS.length; ri++) {
-    if (nodesUsed >= perCube) break;
-    if (best && best.length <= 14) break; // already a perfect-score length
+  const stats = { axes: [], second: null };
+
+  function runRotation(ri, budget) {
     const rot = ROTATIONS[ri];
     const rcube = parseFacelets(rotateFacelets(facelets, rot));
-    const res = solveOne(rcube, tables, Math.min(perRot, perCube - nodesUsed), maxTotal);
+    const res = solveOne(rcube, tables, budget, maxTotal);
     nodesUsed += res.nodes;
-    if (!res.moves) continue;
-    const moves = unrotateMoves(res.moves, rot);
-    // Verify by replaying on the original cube; discard anything invalid.
-    const check = cloneCube(cube);
-    applyMoves(check, moves);
-    if (!isSolved(check)) continue;
-    if (!best || moves.length < best.length) best = moves;
+    let len = null;
+    if (res.moves) {
+      const moves = unrotateMoves(res.moves, rot);
+      const check = cloneCube(cube);
+      applyMoves(check, moves);
+      if (isSolved(check)) {
+        len = moves.length;
+        if (!best || len < best.length) best = moves;
+      }
+    }
+    return { ri, len, nodes: res.nodes, p1: res.stats.p1, p2: res.stats.p2, h: res.stats.h };
   }
-  if (best) return { moves: best, nodes: nodesUsed };
+
+  // Stage A: one representative per axis.
+  let bestAxis = -1;
+  for (let ai = 0; ai < AXIS_REPS.length; ai++) {
+    if (nodesUsed >= perCube) break;
+    if (best && best.length <= 14) break; // already a perfect-score length
+    const budget = Math.min(perAxis, perCube - nodesUsed);
+    if (budget <= 0) break;
+    const st = runRotation(AXIS_REPS[ai], budget);
+    stats.axes.push(st);
+    if (st.len !== null && (bestAxis < 0 || st.len < stats.axes[bestAxis].len)) bestAxis = ai;
+  }
+  // Stage B: second representative of the best axis with leftover nodes.
+  if (secondRep && bestAxis >= 0 && best && best.length > 14 && nodesUsed < perCube) {
+    const leftover = perCube - nodesUsed;
+    if (leftover >= 2000000) {
+      const st = runRotation(AXIS_SECOND_REPS[bestAxis], leftover);
+      stats.second = st;
+    }
+  }
+  if (best) return { moves: best, nodes: nodesUsed, stats };
   // Fallback: identity orientation, deeper search, bigger budget.
   const res = solveOne(cube, tables, 3000000, 24);
   if (res.moves) {
     const check = cloneCube(cube);
     applyMoves(check, res.moves);
-    if (isSolved(check)) return { moves: res.moves, nodes: nodesUsed + res.nodes };
+    if (isSolved(check)) return { moves: res.moves, nodes: nodesUsed + res.nodes, stats };
   }
   const res2 = solveOne(cube, tables, 10000000, 26);
   if (res2.moves) {
     const check = cloneCube(cube);
     applyMoves(check, res2.moves);
-    if (isSolved(check)) return { moves: res2.moves, nodes: nodesUsed + res2.nodes };
+    if (isSolved(check)) return { moves: res2.moves, nodes: nodesUsed + res2.nodes, stats };
   }
   return null;
 }
